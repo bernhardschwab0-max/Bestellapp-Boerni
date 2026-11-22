@@ -617,7 +617,8 @@ function berechneBackzettel(backtag, sorten, lager) {
 }
 
 // ---------- Preise, Rabatt, Deckungsbeitrag ----------
-const RABATTE = [0, 3, 5, 10, 15, 20, 30, 40];
+// Schnellwahl (Börni 22.11.2026: 10/15/20/25 %) – jeder andere Wert über das Feld „anderer“
+const RABATTE = [0, 10, 15, 20, 25];
 // Stammkunden-Rabatt (Börni 13.11.2026): nur für Wiederverkäufer (Firmen, Gasthäuser) – nicht für Privatkunden.
 // Klasse nach Bestellungen pro Woche (Schnitt der letzten 4 Wochen vor dem Backtag): A ab 4, B ab 3, C ab 1 (also 1–2).
 // Die Rabatt-Prozente trägt Börni unter Einstellungen → Kunden ein (stehen bewusst nicht im Code).
@@ -1009,25 +1010,46 @@ function Stepper({ value, onChange, halbe }) {
   );
 }
 
-// Rabatt-Auswahl (Kein, 10 %, 15 % …)
+// Rabatt-Auswahl: Schnellwahl (Kein, 10, 15, 20, 25 %) und Feld für jeden anderen Wert (z.B. 12 oder 13 %)
 function RabattWahl({ wert, onChange, klein }) {
   const w = Number(wert) || 0;
   const liste = RABATTE.includes(w) ? RABATTE : [...RABATTE, w].sort((a, b) => a - b);
+  const [eigen, setEigen] = useState("");
+  const eingeben = (text) => {
+    setEigen(text);
+    const n = Number(String(text).replace(",", "."));
+    if (String(text).trim() !== "" && n >= 0 && n <= 100) onChange(Math.round(n * 10) / 10);
+  };
   return (
-    <div className="flex flex-wrap gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5">
       {liste.map((r) => {
-        const on = (Number(wert) || 0) === r;
+        const on = w === r;
         return (
           <button
             key={r}
-            onClick={() => onChange(r)}
+            onClick={() => {
+              setEigen("");
+              onChange(r);
+            }}
             className={`${klein ? "text-xs px-2 py-1" : "text-sm px-3 py-1.5"} font-semibold rounded-full`}
             style={{ backgroundColor: on ? (r ? COL.warn : COL.ink) : COL.surface, color: on ? "#fff" : COL.ink, border: `1px solid ${on ? (r ? COL.warn : COL.ink) : COL.line}` }}
           >
-            {r ? `−${r} %` : "Kein Rabatt"}
+            {r ? `−${String(r).replace(".", ",")} %` : "Kein Rabatt"}
           </button>
         );
       })}
+      <label className={`flex items-center gap-1 ${klein ? "text-xs" : "text-sm"}`} style={{ color: COL.inkMuted }}>
+        anderer
+        <input
+          value={eigen}
+          onChange={(e) => eingeben(e.target.value)}
+          inputMode="decimal"
+          placeholder="z.B. 12"
+          aria-label="Anderer Rabatt in Prozent"
+          style={{ ...inputStyle, width: klein ? 56 : 70, padding: klein ? "3px 6px" : "5px 8px", fontSize: klein ? 12 : 14 }}
+        />
+        %
+      </label>
     </div>
   );
 }
@@ -2919,7 +2941,22 @@ function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDis
                       + Sonderpreis
                     </button>
                   )}
-                  <button style={{ color: COL.warn }} className="ml-auto" onClick={() => window.confirm(`Sorte „${s.kurz}“ löschen?`) && setSorten((ss) => ss.filter((x) => x.id !== s.id))}>Löschen</button>
+                  <button
+                    style={{ color: COL.accent }}
+                    className="ml-auto"
+                    title="Sorte kopieren – z.B. für eine andere Packungsgröße (2er statt 4er)"
+                    onClick={() =>
+                      setSorten((ss) => {
+                        const i = ss.findIndex((x) => x.id === s.id);
+                        // WhatsApp-Schreibweisen nicht mitkopieren, sonst würden beide Sorten auf dieselben Wörter passen
+                        const kopie = { ...JSON.parse(JSON.stringify(s)), id: uid(), kurz: `${s.kurz} 2`, name: `${s.name} (Kopie)`, aliases: "" };
+                        return [...ss.slice(0, i + 1), kopie, ...ss.slice(i + 1)];
+                      })
+                    }
+                  >
+                    📄 Kopieren
+                  </button>
+                  <button style={{ color: COL.warn }} onClick={() => window.confirm(`Sorte „${s.kurz}“ löschen?`) && setSorten((ss) => ss.filter((x) => x.id !== s.id))}>Löschen</button>
                 </div>
                 <div className="mt-2">
                   <Field label="Andere Schreibweisen für WhatsApp (mit Komma)">
