@@ -744,30 +744,40 @@ function stueckKosten(sorte, lager) {
       if (preisFehlt(m)) ohnePreis.add(m.name);
     });
   let kosten = 0;
+  // Einzelne Teile für den Preis-Rechner (z.B. Kletzenbrot-Teig + Früchtemischung)
+  const teile = [];
   const haupt = findRezept(recipes, sorte.rezept);
   if (!haupt) unbekannt = true;
   else {
-    kosten += gProStueck(sorte, haupt) * rezeptKostenProG(haupt, materials);
+    const g = gProStueck(sorte, haupt);
+    const k = g * rezeptKostenProG(haupt, materials);
+    kosten += k;
+    teile.push({ name: haupt.name, g, kosten: k, haupt: true, ganz: !(zahl(sorte.gProStueck) > 0) && (Number(haupt.stueckProAnsatz) || 1) === 1 });
     pruefen(haupt);
   }
-  (sorte.extras || []).forEach((x) => {
+  (sorte.extras || []).forEach((x, idx) => {
     if (x.rohstoff) {
       const m = findRohstoff(materials, x.rohstoff);
       if (!m) unbekannt = true;
       else {
-        kosten += zahl(x.g) * (Number(m.price) || 0);
+        const k = zahl(x.g) * (Number(m.price) || 0);
+        kosten += k;
+        teile.push({ name: m.name, g: zahl(x.g), kosten: k, idx, rohstoff: true });
         if (preisFehlt(m)) ohnePreis.add(m.name);
       }
     } else if (x.rezept) {
       const r = findRezept(recipes, x.rezept);
       if (!r) unbekannt = true;
       else {
-        kosten += (zahl(x.g) || gProStueck({ gProStueck: "" }, r)) * rezeptKostenProG(r, materials);
+        const g = zahl(x.g) || gProStueck({ gProStueck: "" }, r);
+        const k = g * rezeptKostenProG(r, materials);
+        kosten += k;
+        teile.push({ name: r.name, g, kosten: k, idx, ganz: !(zahl(x.g) > 0) && (Number(r.stueckProAnsatz) || 1) === 1 });
         pruefen(r);
       }
     }
   });
-  return { kosten, ohnePreis, unbekannt };
+  return { kosten, ohnePreis, unbekannt, teile };
 }
 // Herstellungskosten (Strom, Arbeitszeit, Verpackung) als Prozent der Materialkosten – laut Börni ca. gleich viel wie das Material
 const HERSTELL_PROZENT_STANDARD = 90;
@@ -2738,8 +2748,12 @@ function TeamBereich({ daten, setDaten }) {
 // dann Aufschlag in % → Preisvorschlag, auf 5 Cent gerundet
 const AUFSCHLAEGE = [100, 150, 200, 250, 300];
 const auf5Cent = (n) => Math.round(n * 20) / 20;
-function PreisRechner({ sorte, lager, herstellProzent, onPreis, onAufschlag }) {
+// Gehören zwei Rezepte zusammen (z.B. Kletzenbrot + Früchtemischung Kletzenbrot), wird das zweite als Extra dazugerechnet:
+// ohne g-Angabe kommt pro Stück 1 ganzes Rezept (1 Ansatz) dazu.
+function PreisRechner({ sorte, lager, rezepte = [], herstellProzent, onPreis, onAufschlag, onExtras }) {
   const [offen, setOffen] = useState(false);
+  const [dazuWahl, setDazuWahl] = useState(false);
+  const extras = sorte.extras || [];
   const k = stueckKosten(sorte, lager);
   const verp = zahl(sorte.verpackung);
   const material = k.kosten + verp;
@@ -2749,13 +2763,16 @@ function PreisRechner({ sorte, lager, herstellProzent, onPreis, onAufschlag }) {
   const a = Number(String(aufschlagText).replace(",", "."));
   const vorschlag = material > 0 && String(aufschlagText).trim() !== "" && isFinite(a) ? auf5Cent(material * (1 + a / 100)) : null;
   const selbst = material + (k.kosten * (Number(herstellProzent) || 0)) / 100;
-  const hatExtras = (sorte.extras || []).some((x) => x.rezept || x.rohstoff);
+  const mono = { fontFamily: "'IBM Plex Mono', monospace", whiteSpace: "nowrap" };
   const zeile = (label, wert, fett) => (
-    <div className="flex justify-between gap-3" style={{ fontWeight: fett ? 700 : 400, borderTop: fett ? `1px solid ${COL.line}` : "none", paddingTop: fett ? 4 : 0, marginTop: fett ? 2 : 0 }}>
-      <span>{label}</span>
-      <span style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{wert}</span>
+    <div className="flex items-center gap-2" style={{ fontWeight: fett ? 700 : 400, borderTop: fett ? `1px solid ${COL.line}` : "none", paddingTop: fett ? 4 : 0, marginTop: fett ? 2 : 0 }}>
+      <span className="flex-1 min-w-0">{label}</span>
+      <span style={mono}>{wert}</span>
+      <span style={{ width: 16, flex: "none" }} />
     </div>
   );
+  const gText = (t) => (t.ganz ? `ganzes Rezept · ${fmtNum(t.g, 0)} g` : `${fmtNum(t.g, t.g < 100 ? 1 : 0)} g`);
+  const hauptName = k.teile.find((t) => t.haupt)?.name;
   return (
     <div className="mt-2 rounded-xl p-2.5 text-sm" style={{ backgroundColor: COL.bg }}>
       <button className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 text-left" onClick={() => setOffen(!offen)} aria-expanded={offen}>
@@ -2765,11 +2782,55 @@ function PreisRechner({ sorte, lager, herstellProzent, onPreis, onAufschlag }) {
       </button>
       {offen && (
         <div className="mt-2 flex flex-col gap-2">
-          <div className="flex flex-col gap-0.5">
-            {zeile(`Rohstoffe (Rezept${hatExtras ? " + Extras" : ""})`, fmtEUR(k.kosten))}
+          <div className="flex flex-col gap-1">
+            {k.teile.map((t, i) => (
+              <div key={i} className="flex items-center gap-2">
+                <span className="flex-1 min-w-0">
+                  {t.haupt ? "" : "+ "}
+                  {t.name}
+                  <span className="text-xs" style={{ color: COL.inkMuted }}> · {gText(t)}</span>
+                </span>
+                <span style={mono}>{fmtEUR(t.kosten)}</span>
+                {t.haupt ? (
+                  <span style={{ width: 16, flex: "none" }} />
+                ) : (
+                  <button style={{ color: COL.warn, width: 16, flex: "none" }} onClick={() => onExtras(extras.filter((_, j) => j !== t.idx))} aria-label={`${t.name} nicht mehr dazurechnen`}>
+                    <IcX size={14} />
+                  </button>
+                )}
+              </div>
+            ))}
+            {!k.teile.length && zeile("Rohstoffe", fmtEUR(0))}
+            {dazuWahl ? (
+              <div className="flex items-center gap-2">
+                <select
+                  autoFocus
+                  style={{ ...inputStyle, padding: "6px 8px", flex: 1, minWidth: 0 }}
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value) onExtras([...extras, { rezept: e.target.value, rohstoff: "", g: "" }]);
+                    setDazuWahl(false);
+                  }}
+                  aria-label="Rezept, das dazugerechnet wird"
+                >
+                  <option value="">– welches Rezept gehört dazu? –</option>
+                  {rezepte.filter((r) => r.name !== hauptName).map((r) => <option key={r.id} value={r.name}>{r.name}</option>)}
+                </select>
+                <button style={{ color: COL.inkMuted }} onClick={() => setDazuWahl(false)} aria-label="Abbrechen"><IcX size={16} /></button>
+              </div>
+            ) : (
+              <button className="self-start text-left text-sm font-semibold py-0.5" style={{ color: COL.accent }} onClick={() => setDazuWahl(true)}>
+                + Rezept dazurechnen (z.B. Früchtemischung)
+              </button>
+            )}
             {zeile("Verpackung", fmtEUR(verp))}
             {zeile("Materialkosten für 1 Stück", fmtEUR(material), true)}
           </div>
+          {k.teile.some((t) => t.ganz && !t.haupt) && (
+            <div className="text-xs" style={{ color: COL.inkMuted }}>
+              „ganzes Rezept“ = pro Stück wird 1 Ansatz gerechnet. Brauchst du weniger oder mehr, trag oben beim Extra die g pro Stück ein.
+            </div>
+          )}
           {k.unbekannt && <div className="text-xs" style={{ color: COL.warn }}>⚠️ Rezept oder Extra nicht in der Lager-App gefunden – die Kosten sind nicht vollständig.</div>}
           {k.ohnePreis.size > 0 && <div className="text-xs" style={{ color: COL.amber }}>⚠️ Ohne Einkaufspreis: {[...k.ohnePreis].join(", ")} – in der Lager-App nachtragen, sonst ist es zu billig gerechnet.</div>}
           <div>
@@ -2890,7 +2951,7 @@ function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDis
                     <input style={inputStyle} inputMode="numeric" value={s.charge ?? ""} placeholder="1" onChange={(e) => upd(s.id, { charge: e.target.value })} aria-label="Stück pro Charge – der Planer rundet darauf auf" />
                   </Field>
                 </div>
-                <PreisRechner sorte={s} lager={lager} herstellProzent={herstellProzentVon(daten)} onPreis={(p) => upd(s.id, { preis: p })} onAufschlag={(v) => upd(s.id, { aufschlag: v })} />
+                <PreisRechner sorte={s} lager={lager} rezepte={rezepte} herstellProzent={herstellProzentVon(daten)} onPreis={(p) => upd(s.id, { preis: p })} onAufschlag={(v) => upd(s.id, { aufschlag: v })} onExtras={(extras) => upd(s.id, { extras })} />
                 {Object.entries(s.ereignisse || {}).map(([key, p]) => (
                   <div key={key} className="flex items-end gap-2 mt-2">
                     <div className="flex-1 min-w-0">
