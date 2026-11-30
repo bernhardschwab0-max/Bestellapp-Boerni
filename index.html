@@ -2734,6 +2734,83 @@ function TeamBereich({ daten, setDaten }) {
   );
 }
 
+// Preis kalkulieren (nur Chef): zuerst die Materialkosten für 1 Stück (Rohstoffe aus Rezept + Extras, dazu Verpackung),
+// dann Aufschlag in % → Preisvorschlag, auf 5 Cent gerundet
+const AUFSCHLAEGE = [100, 150, 200, 250, 300];
+const auf5Cent = (n) => Math.round(n * 20) / 20;
+function PreisRechner({ sorte, lager, herstellProzent, onPreis, onAufschlag }) {
+  const [offen, setOffen] = useState(false);
+  const k = stueckKosten(sorte, lager);
+  const verp = zahl(sorte.verpackung);
+  const material = k.kosten + verp;
+  const preis = Number(sorte.preis) || 0;
+  const jetzt = material > 0 && preis > 0 ? Math.round((preis / material - 1) * 100) : null;
+  const aufschlagText = sorte.aufschlag ?? "";
+  const a = Number(String(aufschlagText).replace(",", "."));
+  const vorschlag = material > 0 && String(aufschlagText).trim() !== "" && isFinite(a) ? auf5Cent(material * (1 + a / 100)) : null;
+  const selbst = material + (k.kosten * (Number(herstellProzent) || 0)) / 100;
+  const hatExtras = (sorte.extras || []).some((x) => x.rezept || x.rohstoff);
+  const zeile = (label, wert, fett) => (
+    <div className="flex justify-between gap-3" style={{ fontWeight: fett ? 700 : 400, borderTop: fett ? `1px solid ${COL.line}` : "none", paddingTop: fett ? 4 : 0, marginTop: fett ? 2 : 0 }}>
+      <span>{label}</span>
+      <span style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{wert}</span>
+    </div>
+  );
+  return (
+    <div className="mt-2 rounded-xl p-2.5 text-sm" style={{ backgroundColor: COL.bg }}>
+      <button className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 text-left" onClick={() => setOffen(!offen)} aria-expanded={offen}>
+        <span>🧮 Material <b>{material > 0 ? fmtEUR(material) : "–"}</b></span>
+        {jetzt !== null && <span style={{ color: COL.inkMuted }}>Preis {fmtEUR(preis)} = <b style={{ color: jetzt < 0 ? COL.warn : COL.ink }}>{jetzt >= 0 ? "+" : ""}{jetzt} %</b></span>}
+        <span className="ml-auto font-semibold" style={{ color: COL.accent }}>{offen ? "▴ zu" : "Preis rechnen ▾"}</span>
+      </button>
+      {offen && (
+        <div className="mt-2 flex flex-col gap-2">
+          <div className="flex flex-col gap-0.5">
+            {zeile(`Rohstoffe (Rezept${hatExtras ? " + Extras" : ""})`, fmtEUR(k.kosten))}
+            {zeile("Verpackung", fmtEUR(verp))}
+            {zeile("Materialkosten für 1 Stück", fmtEUR(material), true)}
+          </div>
+          {k.unbekannt && <div className="text-xs" style={{ color: COL.warn }}>⚠️ Rezept oder Extra nicht in der Lager-App gefunden – die Kosten sind nicht vollständig.</div>}
+          {k.ohnePreis.size > 0 && <div className="text-xs" style={{ color: COL.amber }}>⚠️ Ohne Einkaufspreis: {[...k.ohnePreis].join(", ")} – in der Lager-App nachtragen, sonst ist es zu billig gerechnet.</div>}
+          <div>
+            <div className="mb-1" style={{ color: COL.inkMuted }}>Wie viel % schlägst du auf die Materialkosten drauf?</div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {AUFSCHLAEGE.map((p) => {
+                const on = String(aufschlagText) === String(p);
+                return (
+                  <button key={p} onClick={() => onAufschlag(String(p))} className="text-sm font-semibold px-2.5 py-1 rounded-full" style={{ backgroundColor: on ? COL.accent : COL.surface, color: on ? "#fff" : COL.ink, border: `1px solid ${on ? COL.accent : COL.line}` }}>
+                    {p} %
+                  </button>
+                );
+              })}
+              <input style={{ ...inputStyle, width: 76, padding: "6px 8px" }} inputMode="decimal" value={aufschlagText} placeholder="anderer" onChange={(e) => onAufschlag(e.target.value.replace(",", "."))} aria-label="Aufschlag in Prozent" />
+              <span>%</span>
+            </div>
+          </div>
+          {vorschlag !== null && (
+            <div className="rounded-lg p-2" style={{ backgroundColor: COL.surface, border: `1px solid ${COL.line}` }}>
+              <div className="flex flex-wrap items-center gap-2">
+                <span>{fmtEUR(material)} + {fmtNum(a, 1)} % = <b className="text-base">{fmtEUR(vorschlag)}</b></span>
+                <span className="text-xs" style={{ color: COL.inkMuted }}>(auf 5 Cent gerundet)</span>
+                {Math.abs(vorschlag - preis) > 0.001 ? (
+                  <button className="ml-auto text-sm font-semibold px-3 py-1.5 rounded-lg" style={{ backgroundColor: COL.accent, color: "#fff" }} onClick={() => onPreis(vorschlag.toFixed(2))}>✓ Als Preis übernehmen</button>
+                ) : (
+                  <span className="ml-auto text-sm font-semibold" style={{ color: COL.ok || COL.accent }}>✓ ist der Preis</span>
+                )}
+              </div>
+              <div className="text-xs mt-1" style={{ color: vorschlag < selbst ? COL.warn : COL.inkMuted }}>
+                Mit Herstellungskosten ({fmtNum(Number(herstellProzent) || 0, 0)} % vom Material) kostet dich 1 Stück {fmtEUR(selbst)} –{" "}
+                {vorschlag < selbst ? `${fmtEUR(selbst - vorschlag)} Verlust!` : `bleiben ${fmtEUR(vorschlag - selbst)} Gewinn.`}
+              </div>
+            </div>
+          )}
+          {jetzt !== null && <div className="text-xs" style={{ color: COL.inkMuted }}>Jetziger Preis {fmtEUR(preis)} = {jetzt >= 0 ? "+" : ""}{jetzt} % auf die Materialkosten.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDisconnect, letzterStand, onAbgleichen, onSpeicherPruefen }) {
   const [bereich, setBereich] = useState("sorten");
   const [neueKunden, setNeueKunden] = useState("");
@@ -2773,7 +2850,7 @@ function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDis
       {bereich === "sorten" && (
         <>
           <p className="text-sm" style={{ color: COL.inkMuted }}>
-            Für jede Sorte: welches Rezept aus der Lager-App, wie schwer ein Stück ist (leer = aus dem Rezept) und der Verkaufspreis. „Extra“ ist z.B. eine Füllung oder ein Topping mit eigenem Rezept.
+            Für jede Sorte: welches Rezept aus der Lager-App, wie schwer ein Stück ist (leer = aus dem Rezept) und der Verkaufspreis. „Extra“ ist z.B. eine Füllung oder ein Topping mit eigenem Rezept. Unter jeder Sorte steht, was das Material für 1 Stück kostet – mit „Preis rechnen“ schlägst du deine % drauf.
           </p>
           {daten.sorten.map((s, idx) => {
             const rez = findRezept(lager?.recipes || [], s.rezept);
@@ -2813,6 +2890,7 @@ function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDis
                     <input style={inputStyle} inputMode="numeric" value={s.charge ?? ""} placeholder="1" onChange={(e) => upd(s.id, { charge: e.target.value })} aria-label="Stück pro Charge – der Planer rundet darauf auf" />
                   </Field>
                 </div>
+                <PreisRechner sorte={s} lager={lager} herstellProzent={herstellProzentVon(daten)} onPreis={(p) => upd(s.id, { preis: p })} onAufschlag={(v) => upd(s.id, { aufschlag: v })} />
                 {Object.entries(s.ereignisse || {}).map(([key, p]) => (
                   <div key={key} className="flex items-end gap-2 mt-2">
                     <div className="flex-1 min-w-0">
@@ -4061,7 +4139,14 @@ function App() {
                 </button>
               </div>
             </div>
-            <div className="mt-3 text-white text-lg" style={{ fontFamily: "'Fraunces', serif", fontWeight: 600 }}>Bestellungen 🧾</div>
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <div className="text-white text-lg" style={{ fontFamily: "'Fraunces', serif", fontWeight: 600 }}>Bestellungen 🧾</div>
+              {chef && (
+                <button onClick={() => Zugang.appWahl({ zurueck: true })} className="text-xs font-semibold px-3 py-1.5 rounded-full whitespace-nowrap" style={{ backgroundColor: "rgba(255,255,255,0.16)", color: "#fff" }} title="Andere App öffnen (Lager-App, Rezept-App)">
+                  ⇄ Apps
+                </button>
+              )}
+            </div>
             <div className="flex items-center gap-2 mt-2">
               <select
                 value={backtagId || ""}
