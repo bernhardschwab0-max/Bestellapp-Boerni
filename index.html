@@ -1719,7 +1719,7 @@ function FreiVerkaufKarte({ chef, backtag, backtage, sorten, planer, updateBackt
   );
 }
 
-function BackzettelTab({ chef, backtag, backtage, sorten, lager, planer, updateBacktag, onUebergeben, onReloadLager, onDrucken }) {
+function BackzettelTab({ chef, backtag, backtage, sorten, lager, planer, updateBacktag, onReloadLager, onDrucken }) {
   const bz = useMemo(() => berechneBackzettel(backtag, sorten, lager), [backtag, sorten, lager]);
   const [offen, setOffen] = useState({});
   const umsatz = (backtag.bestellungen || []).reduce((s, b) => s + bestellSumme(b, sorten), 0);
@@ -1893,14 +1893,13 @@ function BackzettelTab({ chef, backtag, backtage, sorten, lager, planer, updateB
 
       <div className="flex flex-wrap gap-2 no-print">
         <Btn onClick={() => onDrucken("backzettel")}><IcPrint size={16} /> Backzettel drucken</Btn>
-        {chef && (
-          <Btn primary onClick={() => onUebergeben(bz)} disabled={!bz.rohstoffe.length}>
-            <IcSend size={16} /> {backtag.lagerUebergeben ? "Nochmal an Lager-App senden" : "An Lager-App übergeben"}
-          </Btn>
-        )}
+      </div>
+      {/* Seit 6.12.2026 zieht nur die Rezept-App vom Lager ab (sobald ein Rezept fertig abgewogen ist) – sonst doppelt */}
+      <div className="text-sm no-print" style={{ color: COL.inkMuted }}>
+        📦 Vom Lager abgezogen wird in der Rezept-App – automatisch, sobald ein Rezept fertig abgewogen ist.
       </div>
       {chef && backtag.lagerUebergeben && (
-        <div className="text-sm no-print" style={{ color: COL.ok }}>✅ Am {new Date(backtag.lagerUebergeben).toLocaleString("de-DE")} an die Lager-App übergeben.</div>
+        <div className="text-xs no-print" style={{ color: COL.inkMuted }}>Früher übergeben: {new Date(backtag.lagerUebergeben).toLocaleString("de-DE")} (zurücknehmen in der Lager-App → Bestellung → Bestellverlauf).</div>
       )}
     </div>
   );
@@ -4157,20 +4156,8 @@ function App() {
     return null;
   };
 
-  const uebergeben = (bz) => {
-    const payload = {
-      id: `bestellapp-${backtag.id}`,
-      label: `Backzettel ${fmtDatum(backtag.datum)} (Bestell-App)`,
-      items: bz.rohstoffe.map((r) => ({ materialId: r.materialId, needed: Math.round(r.menge * 10) / 10, name: r.mat.name })),
-    };
-    if (backtag.lagerUebergeben && !window.confirm("Dieser Backzettel wurde schon übergeben. Die Lager-App ersetzt dann den alten Abzug durch den neuen. Weiter?")) return;
-    updateBacktag((bt) => ({ ...bt, lagerUebergeben: new Date().toISOString() }));
-    const url = `${LAGER_APP_URL}#backzettel=${encodeURIComponent(JSON.stringify(payload))}`;
-    // Erst wechseln, wenn gespeichert ist (spätestens nach 5 Sekunden)
-    setTimeout(() => {
-      Promise.race([jetztSpeichern(), new Promise((r) => setTimeout(r, 5000))]).finally(() => (window.location.href = url));
-    }, 50);
-  };
+  // „An Lager-App übergeben“ gibt es seit 6.12.2026 nicht mehr: vom Lager zieht nur die Rezept-App ab
+  // (automatisch, sobald ein Rezept fertig abgewogen ist) – sonst würde doppelt abgezogen.
 
   const disconnect = () => {
     if (!window.confirm("Verbindung auf diesem Gerät trennen? Deine Daten bleiben online erhalten.")) return;
@@ -4311,7 +4298,7 @@ function App() {
         ) : tab === "bestellungen" ? (
           <BestellungenTab nurLesen={!chef} backtag={backtag} sorten={daten.sorten} kunden={daten.kunden} lager={lager} herstellProzent={herstellProzentVon(daten)} updateBacktag={updateBacktag} addKunde={addKunde} letzteBestellung={letzteBestellung} klasseVon={(k) => kundeKlasse(daten, k, backtag?.datum)} />
         ) : tab === "backzettel" ? (
-          <BackzettelTab chef={chef} backtag={backtag} backtage={daten.backtage} sorten={daten.sorten} lager={lager} planer={daten.planer} updateBacktag={updateBacktag} onUebergeben={uebergeben} onReloadLager={() => ladeLager()} onDrucken={setDruck} />
+          <BackzettelTab chef={chef} backtag={backtag} backtage={daten.backtage} sorten={daten.sorten} lager={lager} planer={daten.planer} updateBacktag={updateBacktag} onReloadLager={() => ladeLager()} onDrucken={setDruck} />
         ) : tab === "einkauf" && chef ? (
           <EinkaufTab backtag={backtag} sorten={daten.sorten} lager={lager} daten={daten} setDaten={setDaten} updateBacktag={updateBacktag} onDrucken={setDruck} />
         ) : tab === "expedit" || !chef ? (
