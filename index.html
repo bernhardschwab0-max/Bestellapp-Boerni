@@ -92,7 +92,7 @@ const { useState, useEffect, useMemo, useRef } = React;
 
 // ---------- Einstellungen ----------
 const LAGER_APP_URL = "https://bernhardschwab0-max.github.io/Lagerapp-B-rni/";
-const MAX_BACKTAGE = 26; // ältere Backtage werden beim Speichern entfernt (jsonbin-Gratislimit 100 kb)
+const MAX_BACKTAGE = 26; // ältere Backtage werden beim Speichern entfernt (jsonbin-Gratislimit 100 kb) – vorher kommen sie in die Jahressumme (archivieren)
 
 // ---------- Design (wie Lager-App) ----------
 const COL = {
@@ -361,10 +361,14 @@ async function binWrite(apiKey, binId, data) {
   }
 }
 
-// Form der Bestell-Daten im Speicher (ohne _stand, Backtage wie beim Speichern sortiert und gekürzt)
+// Form der Bestell-Daten im Speicher (ohne _stand, Backtage wie beim Speichern sortiert und gekürzt).
+// Backtage, die wegen MAX_BACKTAGE wegfallen, kommen vorher in die Jahressumme (jahresArchiv) – sonst fehlen sie
+// in der Jahresübersicht. Weil das hier passiert, gilt es für jedes Speichern und jeden Abgleich gleich.
 function bestellNormalisieren(d) {
   const { _stand, ...rest } = d || {};
-  return { ...rest, backtage: [...(rest.backtage || [])].sort((a, b) => b.datum.localeCompare(a.datum)).slice(0, MAX_BACKTAGE) };
+  const sortiert = [...(rest.backtage || [])].sort((a, b) => b.datum.localeCompare(a.datum));
+  const weg = sortiert.slice(MAX_BACKTAGE);
+  return { ...rest, ...(weg.length ? { jahresArchiv: archivieren(rest, weg) } : {}), backtage: sortiert.slice(0, MAX_BACKTAGE) };
 }
 
 // Alle Speicher des Kontos auflisten (je Seite 10, höchstens 5 Seiten)
@@ -871,6 +875,143 @@ function freiWirtschaft(backtag, sorten, lager, herstellProzent = HERSTELL_PROZE
   const herstell = runden2((kosten * (Number(herstellProzent) || 0)) / 100);
   const gewinn = runden2(brutto - kosten - herstell - verpackung);
   return { brutto, rabatt: 0, netto: brutto, kosten, db: runden2(brutto - kosten), herstell, verpackung, gewinn, gewinnOhneRabatt: gewinn, retoureWert: 0, bestellt: brutto, stueck, verkauft, offen, ohnePreis, unbekannt };
+}
+
+// ---------- Jahresübersicht (Börni 15.12.2026: Einnahmen, Ausgaben, welcher Kunde wie viel und was gekauft hat) ----------
+// Eine Jahressumme: { id: "2026", ids: [Backtag-IDs], tage, von, bis,
+//   kunden: { kundeId: { n: Name, b: Bestellungen, r: Rabatt €, s: { sorteId: [verkauft, Betrag ohne Rabatt, Retoure Stk, Retoure €] } } },
+//   frei: { sorteId: [gebacken, verkauft, Betrag] }, kalk: { stunden, lohn, zinsen }, namen: { sorteId: Name } }
+// Gespeichert (daten.jahresArchiv) werden nur Backtage, die wegen MAX_BACKTAGE wegfallen; die übrigen rechnet die
+// Übersicht jedes Mal frisch dazu. Beträge bleiben so, wie sie beim Archivieren waren; die Materialkosten rechnet die
+// Übersicht aus den Stückzahlen mit den aktuellen Lager-Preisen (wie „Kunden & €“).
+function jahrLeer(jahr) {
+  return { id: jahr, ids: [], tage: 0, von: "", bis: "", kunden: {}, frei: {}, kalk: { stunden: 0, lohn: 0, zinsen: 0 }, namen: {} };
+}
+function jahrSammeln(j, bt, d) {
+  const sorten = d.sorten || [];
+  const sorte = (sid) => sorten.find((x) => x.id === sid);
+  const merkName = (s) => { if (s) j.namen[s.id] = s.name || s.kurz; };
+  j.ids.push(bt.id);
+  j.tage += 1;
+  if (!j.von || bt.datum < j.von) j.von = bt.datum;
+  if (!j.bis || bt.datum > j.bis) j.bis = bt.datum;
+  (bt.bestellungen || []).forEach((b) => {
+    if (!b.kundeId) return;
+    const k = j.kunden[b.kundeId] || (j.kunden[b.kundeId] = { n: "", b: 0, r: 0, s: {} });
+    const kunde = (d.kunden || []).find((x) => x.id === b.kundeId);
+    if (kunde) k.n = kunde.name;
+    k.b += 1;
+    k.r = runden2(k.r + bestellRabatt(b, sorten));
+    Object.keys(b.items || {}).forEach((sid) => {
+      const menge = Number(b.items[sid]) || 0;
+      if (menge <= 0) return;
+      const s = sorte(sid);
+      merkName(s);
+      const verkauft = verkauftVon(b, sid);
+      const z = k.s[sid] || (k.s[sid] = [0, 0, 0, 0]);
+      z[0] = runden2(z[0] + verkauft);
+      z[1] = runden2(z[1] + betragFuer(s, b.kundeId, verkauft));
+      z[2] = runden2(z[2] + retoureVon(b, sid));
+      z[3] = runden2(z[3] + betragFuer(s, b.kundeId, menge) - betragFuer(s, b.kundeId, verkauft));
+    });
+  });
+  Object.entries(bt.frei || {}).forEach(([sid, f]) => {
+    const s = sorte(sid);
+    const menge = zahl(f?.menge);
+    if (!s || menge <= 0) return;
+    merkName(s);
+    const verkauft = menge - (freiUebrig(f) || 0);
+    const z = j.frei[sid] || (j.frei[sid] = [0, 0, 0]);
+    z[0] = runden2(z[0] + menge);
+    z[1] = runden2(z[1] + verkauft);
+    z[2] = runden2(z[2] + betragFuer(s, null, verkauft));
+  });
+  const kk = kalkKostenTag(d, bt);
+  j.kalk = { stunden: runden2(j.kalk.stunden + kk.stunden), lohn: runden2(j.kalk.lohn + kk.lohn), zinsen: runden2(j.kalk.zinsen + kk.zinsen) };
+}
+// Wegfallende Backtage in die Jahressummen übernehmen (jeder Backtag nur einmal)
+function archivieren(d, weg) {
+  const liste = JSON.parse(JSON.stringify(d.jahresArchiv || []));
+  weg.forEach((bt) => {
+    const jahr = String(bt.datum || "").slice(0, 4);
+    if (!/^\d{4}$/.test(jahr)) return;
+    let j = liste.find((x) => x.id === jahr);
+    if (!j) {
+      j = jahrLeer(jahr);
+      liste.push(j);
+    }
+    if (!j.ids.includes(bt.id)) jahrSammeln(j, bt, d);
+  });
+  return liste.sort((a, b) => b.id.localeCompare(a.id));
+}
+// Ein Jahr: Jahressumme + alle noch vorhandenen Backtage bis heute
+function jahresDaten(daten, jahr, heute) {
+  const archiv = (daten.jahresArchiv || []).find((j) => j.id === jahr);
+  const j = archiv ? JSON.parse(JSON.stringify(archiv)) : jahrLeer(jahr);
+  const schon = new Set(j.ids);
+  (daten.backtage || [])
+    .filter((bt) => String(bt.datum).slice(0, 4) === jahr && bt.datum <= heute && !schon.has(bt.id))
+    .forEach((bt) => jahrSammeln(j, bt, daten));
+  return j;
+}
+function jahresAuswertung(j, daten, lager, herstellProzent) {
+  const sorten = daten.sorten || [];
+  const sName = (sid) => sorten.find((x) => x.id === sid)?.name || j.namen[sid] || "(Sorte gelöscht)";
+  const gebacken = {}; // Stück je Sorte, die Material gekostet haben (auch Retouren und Übriggebliebenes)
+  const dazu = (sid, n) => { gebacken[sid] = (gebacken[sid] || 0) + n; };
+  const kunden = Object.entries(j.kunden).map(([id, k]) => {
+    const liste = Object.entries(k.s).map(([sid, [verkauft, betrag, retoure, retoureWert]]) => {
+      dazu(sid, verkauft + retoure);
+      return { sid, name: sName(sid), verkauft, betrag, retoure, retoureWert: retoureWert || 0 };
+    }).sort((a, b) => b.betrag - a.betrag || b.verkauft - a.verkauft);
+    const brutto = runden2(liste.reduce((s, x) => s + x.betrag, 0));
+    return {
+      id,
+      name: (daten.kunden || []).find((x) => x.id === id)?.name || k.n || "(Kunde gelöscht)",
+      bestellungen: k.b,
+      stueck: runden2(liste.reduce((s, x) => s + x.verkauft, 0)),
+      brutto,
+      rabatt: k.r,
+      netto: runden2(brutto - k.r),
+      retoureWert: runden2(liste.reduce((s, x) => s + x.retoureWert, 0)),
+      sorten: liste,
+    };
+  }).sort((a, b) => b.netto - a.netto || a.name.localeCompare(b.name, "de"));
+  const freiListe = Object.entries(j.frei).map(([sid, [geb, verkauft, betrag]]) => {
+    dazu(sid, geb);
+    return { sid, name: sName(sid), gebacken: geb, verkauft, betrag };
+  }).sort((a, b) => b.betrag - a.betrag);
+  const frei = { sorten: freiListe, betrag: runden2(freiListe.reduce((s, x) => s + x.betrag, 0)), verkauft: runden2(freiListe.reduce((s, x) => s + x.verkauft, 0)), gebacken: runden2(freiListe.reduce((s, x) => s + x.gebacken, 0)) };
+
+  let kosten = 0, verpackung = 0, unbekannt = false;
+  const ohnePreis = new Set();
+  Object.entries(gebacken).forEach(([sid, n]) => {
+    const so = sorten.find((x) => x.id === sid);
+    if (!so) return;
+    const k = stueckKosten(so, lager);
+    kosten += n * k.kosten;
+    verpackung += n * zahl(so.verpackung);
+    k.ohnePreis.forEach((x) => ohnePreis.add(x));
+    if (k.unbekannt) unbekannt = true;
+  });
+  kosten = runden2(kosten);
+  verpackung = runden2(verpackung);
+  const hp = Number(herstellProzent) || 0;
+  const herstell = runden2((kosten * hp) / 100);
+  const bestellBetrag = runden2(kunden.reduce((s, k) => s + k.brutto, 0));
+  const brutto = runden2(bestellBetrag + frei.betrag);
+  const rabatt = runden2(kunden.reduce((s, k) => s + k.rabatt, 0));
+  const netto = runden2(brutto - rabatt);
+  const retoureWert = runden2(kunden.reduce((s, k) => s + k.retoureWert, 0));
+  const ausgaben = runden2(kosten + herstell + verpackung);
+  const w = {
+    brutto, rabattProzent: 0, rabatt, netto, kosten, db: runden2(netto - kosten), herstellProzent: hp, herstell, verpackung,
+    gewinn: runden2(netto - ausgaben), gewinnOhneRabatt: runden2(brutto - ausgaben), retoureWert, bestellt: runden2(brutto + retoureWert),
+    ohnePreis, unbekannt: unbekannt || !lager,
+  };
+  const stundensatz = zahl(daten.kalk?.stundensatz);
+  const kalk = { stunden: j.kalk.stunden, stundensatz, lohn: j.kalk.lohn, zinsen: j.kalk.zinsen, summe: runden2(j.kalk.lohn + j.kalk.zinsen) };
+  return { tage: j.tage, von: j.von, bis: j.bis, kunden, frei, w, kalk, einnahmen: netto, bestellEinnahmen: runden2(bestellBetrag - rabatt), ausgaben, gewinn: w.gewinn };
 }
 const fmtProzent = (n) => (isFinite(n) ? `${Math.round(n)} %` : "–");
 function bestellText(b, sorten) {
@@ -3301,7 +3442,7 @@ function EinstellungenTab({ daten, setDaten, lager, config, onReloadLager, onDis
               })()}
             </div>
             <PlanerEinstellungen daten={daten} setDaten={setDaten} />
-            <div>💾 Speicher belegt: <b>{fmtNum(groesse / 1024)} kb</b> von 100 kb (die letzten {MAX_BACKTAGE} Backtage werden aufgehoben)</div>
+            <div>💾 Speicher belegt: <b>{fmtNum(groesse / 1024)} kb</b> von 100 kb (die letzten {MAX_BACKTAGE} Backtage werden aufgehoben, ältere zählen weiter in der Jahresübersicht)</div>
             <div className="text-sm" style={{ color: COL.inkMuted }}>📱 Neue Geräte richtest du unter <b>👤 Mitarbeiter → Geräte einrichten</b> ein (für dich oder für Mitarbeiter).</div>
             <a href={LAGER_APP_URL} className="underline" style={{ color: COL.accent }}>→ Zur Lager-App</a>
             <Btn onClick={() => Zugang.abmelden()}>Abmelden</Btn>
@@ -3343,6 +3484,16 @@ function abgleichen(basis, mein, dein, schluessel) {
   // Lagerbestand: Änderungen beider Geräte zusammenrechnen (z.B. zwei Abbuchungen)
   if (schluessel === "stock" && [basis, mein, dein].every((v) => typeof v === "number")) {
     return Math.round((dein + (mein - basis)) * 1000) / 1000;
+  }
+  // Jahressummen nie Feld für Feld mischen (Summen und Backtag-Liste gehören zusammen):
+  // je Jahr gilt der Stand, der mehr Backtage enthält
+  if (schluessel === "jahresArchiv" && Array.isArray(mein) && Array.isArray(dein)) {
+    const jahre = new Map();
+    [...dein, ...mein].forEach((j) => {
+      const da = jahre.get(j?.id);
+      if (j?.id && (!da || (j.ids || []).length > (da.ids || []).length)) jahre.set(j.id, j);
+    });
+    return [...jahre.values()].sort((a, b) => b.id.localeCompare(a.id));
   }
   // Listen mit IDs (Rohstoffe, Rezepte, Kunden, Backtage, Bestellungen …): Eintrag für Eintrag
   if (hatIds(mein) && hatIds(dein)) {
@@ -3422,7 +3573,11 @@ function bestellAenderungen(alt, neu) {
     aBest.forEach((a, bid) => { if (!(bt.bestellungen || []).some((b) => b.id === bid)) zeilen.push(`Bestellung ${kName(a.kundeId)} (${d}) gelöscht`); });
     if (ab && bt.lagerUebergeben && ab.lagerUebergeben !== bt.lagerUebergeben) zeilen.push(`Backzettel ${d} an die Lager-App übergeben`);
   });
-  altB.forEach((bt, id) => { if (!neuB.has(id)) zeilen.push(`Backtag gelöscht: ${fmtDatum(bt.datum)}`); });
+  const archiviert = new Set((neu.jahresArchiv || []).flatMap((j) => j.ids || []));
+  altB.forEach((bt, id) => {
+    if (neuB.has(id)) return;
+    zeilen.push(archiviert.has(id) ? `Backtag ${fmtDatum(bt.datum)} in die Jahresübersicht übernommen` : `Backtag gelöscht: ${fmtDatum(bt.datum)}`);
+  });
 
   const altS = nachId(alt.sorten), neuS = nachId(neu.sorten);
   neuS.forEach((s, id) => {
@@ -3845,6 +4000,176 @@ function ExpeditTab({ backtag, sorten, kunden, updateBacktag }) {
 }
 
 // ---------- Haupt-App ----------
+// Jahresübersicht (nur Chef): Einnahmen, Ausgaben, Gewinn; je Kunde Umsatz und was er gekauft hat.
+// Erreichbar über „📊 Jahr“ in der Lager-App (öffnet diese App mit #jahr) und im Tab „Kunden & €“.
+function JahresUebersicht({ daten, lager, herstellProzent, vonLager, onZurueck, onReloadLager }) {
+  const heute = isoHeute();
+  const jahre = useMemo(() => {
+    const s = new Set((daten.jahresArchiv || []).map((j) => j.id));
+    (daten.backtage || []).forEach((bt) => { if (bt.datum <= heute) s.add(String(bt.datum).slice(0, 4)); });
+    s.add(heute.slice(0, 4));
+    return [...s].filter((j) => /^\d{4}$/.test(j)).sort((a, b) => b.localeCompare(a));
+  }, [daten, heute]);
+  const [jahr, setJahr] = useState(heute.slice(0, 4));
+  const a = useMemo(() => jahresAuswertung(jahresDaten(daten, jahr, heute), daten, lager, herstellProzent), [daten, jahr, heute, lager, herstellProzent]);
+  const [offen, setOffen] = useState(() => new Set());
+  const umschalten = (id) => setOffen((o) => { const n = new Set(o); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const datumKurz = (iso) => (iso ? iso.split("-").reverse().join(".") : "");
+  const mono = { fontFamily: "'IBM Plex Mono', monospace", fontWeight: 600, whiteSpace: "nowrap" };
+  const farbe = (n) => (n > 0 ? COL.ok : n < 0 ? COL.warn : COL.inkMuted);
+  const zeile = (label, wert, stil = {}) => (
+    <div className="flex justify-between gap-2" style={stil}>
+      <span>{label}</span>
+      <span style={mono}>{wert}</span>
+    </div>
+  );
+  const zurueck = (
+    <button onClick={onZurueck} className="text-sm font-semibold px-3 py-2 rounded-xl no-print" style={{ backgroundColor: COL.surface, border: `1px solid ${COL.line}`, color: COL.ink }}>
+      ‹ {vonLager ? "Zurück zur Lager-App" : "Zurück"}
+    </button>
+  );
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        {zurueck}
+        {jahre.length > 1 && (
+          <div className="flex gap-1.5 flex-wrap">
+            {jahre.map((x) => (
+              <button key={x} onClick={() => setJahr(x)} className="text-sm font-semibold px-3 py-1.5 rounded-full" style={{ backgroundColor: x === jahr ? COL.accent : COL.surface, color: x === jahr ? "#fff" : COL.ink, border: `1px solid ${x === jahr ? COL.accent : COL.line}` }}>
+                {x}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <Card className="!p-4">
+        <H2>📊 Jahresübersicht {jahr}</H2>
+        <div className="text-xs mb-3" style={{ color: COL.inkMuted }}>
+          {a.tage ? `${a.tage} Backtag${a.tage > 1 ? "e" : ""} vom ${datumKurz(a.von)} bis ${datumKurz(a.bis)}` : "In diesem Jahr gibt es noch keine Backtage (bis heute)."}
+        </div>
+        <div className="rounded-xl p-3 flex flex-col gap-1.5" style={{ backgroundColor: COL.bg }}>
+          <div className="flex justify-between items-baseline gap-2">
+            <span className="font-semibold">Einnahmen</span>
+            <span className="text-xl" style={{ ...mono, color: COL.ok }}>{fmtEUR(a.einnahmen)}</span>
+          </div>
+          <div className="text-xs flex flex-col" style={{ color: COL.inkMuted }}>
+            <span>Bestellungen {fmtEUR(a.bestellEinnahmen)}{a.w.rabatt > 0 ? ` (nach ${fmtEUR(a.w.rabatt)} Rabatt)` : ""}{a.w.retoureWert > 0 ? `, Retouren ${fmtEUR(a.w.retoureWert)} schon abgezogen` : ""}</span>
+            {a.frei.gebacken > 0 && <span>Freier Verkauf {fmtEUR(a.frei.betrag)}</span>}
+          </div>
+          <div className="flex justify-between items-baseline gap-2 mt-1">
+            <span className="font-semibold">Ausgaben</span>
+            <span className="text-xl" style={{ ...mono, color: COL.warn }}>−{fmtEUR(a.ausgaben)}</span>
+          </div>
+          <div className="text-xs flex flex-col" style={{ color: COL.inkMuted }}>
+            <span>Rohstoffe {fmtEUR(a.w.kosten)}</span>
+            {a.w.herstell > 0 && <span>Herstellung (Strom, Arbeit) {a.w.herstellProzent} % vom Material {fmtEUR(a.w.herstell)}</span>}
+            {a.w.verpackung > 0 && <span>Verpackung {fmtEUR(a.w.verpackung)}</span>}
+          </div>
+          <div className="flex justify-between items-baseline gap-2 pt-1.5 mt-1" style={{ borderTop: `1px solid ${COL.line}` }}>
+            <span className="font-bold">{a.gewinn < 0 ? "Verlust" : "Gewinn"}</span>
+            <span className="text-2xl" style={{ ...mono, color: farbe(a.gewinn) }}>{fmtEUR(a.gewinn)}</span>
+          </div>
+          {a.kalk.summe > 0 && (
+            <div className="text-xs flex flex-col" style={{ color: COL.inkMuted }}>
+              <span>Davon gehen noch kalkulatorische Kosten weg (Unternehmerlohn, Zinsen): {fmtEUR(a.kalk.summe)}</span>
+              <span style={{ color: farbe(runden2(a.gewinn - a.kalk.summe)), fontWeight: 600 }}>Ergebnis danach: {fmtEUR(runden2(a.gewinn - a.kalk.summe))}</span>
+            </div>
+          )}
+        </div>
+        {!lager && (
+          <div className="text-xs mt-2 flex items-center gap-2 flex-wrap" style={{ color: COL.warn }}>
+            ⚠️ Die Rohstoffpreise aus der Lager-App sind nicht geladen – die Ausgaben fehlen.
+            <Btn small onClick={onReloadLager}>Nochmal laden</Btn>
+          </div>
+        )}
+        {lager && (a.w.ohnePreis.size > 0 || a.w.unbekannt) && (
+          <div className="text-xs mt-2" style={{ color: COL.amber }}>
+            {a.w.ohnePreis.size > 0 && <>Ohne Preis in der Lager-App (Ausgaben dadurch zu niedrig): {[...a.w.ohnePreis].join(", ")}. </>}
+            {a.w.unbekannt && <>Nicht alle Rezepte gefunden.</>}
+          </div>
+        )}
+        <div className="text-xs mt-2" style={{ color: COL.inkMuted }}>
+          Ausgaben sind berechnet: Rezepte × Rohstoffpreise der Lager-App, dazu Herstellung und Verpackung wie unter „Kunden &amp; €“ – keine Rechnungen oder Belege.
+          Gezählt werden alle Backtage bis heute, auch Retouren und übrig gebliebene Stück kosten Material.
+        </div>
+      </Card>
+
+      <Card className="!p-4">
+        <H2
+          right={a.kunden.length > 0 && (
+            <button className="text-xs underline" style={{ color: COL.inkMuted }} onClick={() => setOffen(offen.size ? new Set() : new Set([...a.kunden.map((k) => k.id), "frei"]))}>
+              {offen.size ? "Alle zu" : "Alle auf"}
+            </button>
+          )}
+        >
+          👥 Kunden
+        </H2>
+        {!a.kunden.length && !a.frei.gebacken && <p className="text-sm" style={{ color: COL.inkMuted }}>Noch keine Bestellungen in {jahr}.</p>}
+        <div className="flex flex-col gap-2">
+          {a.kunden.map((k, i) => {
+            const auf = offen.has(k.id);
+            return (
+              <div key={k.id} className="rounded-xl" style={{ border: `1px solid ${COL.line}`, backgroundColor: auf ? COL.bg : COL.surface }}>
+                <button onClick={() => umschalten(k.id)} className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left">
+                  <span className="min-w-0">
+                    <span className="font-semibold">{i + 1}. {k.name}</span>
+                    <span className="block text-xs" style={{ color: COL.inkMuted }}>
+                      {k.bestellungen} Bestellung{k.bestellungen === 1 ? "" : "en"} · {fmtNum(k.stueck, 1)} Stück
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-2 shrink-0">
+                    <span style={mono}>{fmtEUR(k.netto)}</span>
+                    <span style={{ color: COL.inkMuted }}>{auf ? "▴" : "▾"}</span>
+                  </span>
+                </button>
+                {auf && (
+                  <div className="px-3 pb-3 text-sm flex flex-col gap-1">
+                    {k.sorten.map((s) => (
+                      <div key={s.sid}>
+                        {zeile(<span><b style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{fmtNum(s.verkauft, 1)}×</b> {s.name}</span>, fmtEUR(s.betrag))}
+                        {s.retoure > 0 && <div className="text-xs" style={{ color: COL.warn }}>↩ dazu {fmtNum(s.retoure, 1)} Stück Retoure (gutgeschrieben {fmtEUR(s.retoureWert)})</div>}
+                      </div>
+                    ))}
+                    {k.rabatt > 0 && zeile("Rabatt", `−${fmtEUR(k.rabatt)}`, { color: COL.warn })}
+                    {zeile(k.rabatt > 0 ? "Gesamt nach Rabatt" : "Gesamt", fmtEUR(k.netto), { fontWeight: 700, borderTop: `1px solid ${COL.line}`, paddingTop: 4, marginTop: 2 })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {a.frei.gebacken > 0 && (
+            <div className="rounded-xl" style={{ border: `1px dashed ${COL.line}`, backgroundColor: offen.has("frei") ? COL.bg : COL.surface }}>
+              <button onClick={() => umschalten("frei")} className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left">
+                <span className="min-w-0">
+                  <span className="font-semibold">🛒 Freier Verkauf (ohne Bestellung)</span>
+                  <span className="block text-xs" style={{ color: COL.inkMuted }}>{fmtNum(a.frei.verkauft, 1)} von {fmtNum(a.frei.gebacken, 1)} Stück verkauft</span>
+                </span>
+                <span className="flex items-center gap-2 shrink-0">
+                  <span style={mono}>{fmtEUR(a.frei.betrag)}</span>
+                  <span style={{ color: COL.inkMuted }}>{offen.has("frei") ? "▴" : "▾"}</span>
+                </span>
+              </button>
+              {offen.has("frei") && (
+                <div className="px-3 pb-3 text-sm flex flex-col gap-1">
+                  {a.frei.sorten.map((s) => (
+                    <div key={s.sid}>
+                      {zeile(<span><b style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{fmtNum(s.verkauft, 1)}×</b> {s.name}</span>, fmtEUR(s.betrag))}
+                      {s.gebacken > s.verkauft && <div className="text-xs" style={{ color: COL.inkMuted }}>{fmtNum(s.gebacken - s.verkauft, 1)} Stück übrig geblieben</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Card>
+      <div>{zurueck}</div>
+    </div>
+  );
+}
+
 const TABS = [
   // mobil = kürzere Beschriftung für die untere Leiste am Handy (5 Reiter nebeneinander)
   { key: "bestellungen", label: "Bestellungen", mobil: "Bestellung", icon: IcList },
@@ -3869,6 +4194,17 @@ function App() {
   const [syncFehler, setSyncFehler] = useState("");
   const [neuDatum, setNeuDatum] = useState(null); // offenes Datumsfeld für neuen Backtag
   const [druck, setDruck] = useState(null); // "backzettel" | "kundenzettel" | "lieferliste"
+  // Jahresübersicht: "lager" = aus der Lager-App geöffnet (#jahr), "app" = hier aus „Kunden & €“
+  const [jahr, setJahr] = useState(() => (chef && location.hash === "#jahr" ? "lager" : null));
+  const jahrZu = (ganz) => {
+    if (location.hash === "#jahr") history.replaceState(history.state, "", location.pathname + location.search);
+    if (jahr === "lager" && !ganz) {
+      if (Zugang.appOeffnen) Zugang.appOeffnen("lager");
+      else location.href = "../Lagerapp-B-rni/";
+      return;
+    }
+    setJahr(null);
+  };
   const loadedRef = useRef(false);
   const dirtyRef = useRef(false);
   const skipSaveRef = useRef(false);
@@ -4140,6 +4476,7 @@ function App() {
     setDaten((d) => ({ ...d, backtage: [...d.backtage, bt] }));
     setBacktagId(bt.id);
     setTab("bestellungen");
+    if (jahr) jahrZu(true);
   };
   const updateBacktag = (fn) => setDaten((d) => ({ ...d, backtage: d.backtage.map((b) => (b.id === backtagId ? fn(b) : b)) }));
   const addKunde = (name) => {
@@ -4262,14 +4599,16 @@ function App() {
             const I = t.icon;
             const on = tab === t.key;
             return (
-              <button key={t.key} onClick={() => setTab(t.key)} className="flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-xl" style={{ backgroundColor: on ? COL.accent : "transparent", color: on ? "#fff" : COL.inkMuted }}>
+              <button key={t.key} onClick={() => { setTab(t.key); if (jahr) jahrZu(true); }} className="flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-xl" style={{ backgroundColor: on && !jahr ? COL.accent : "transparent", color: on && !jahr ? "#fff" : COL.inkMuted }}>
                 <I size={16} /> {t.label}
               </button>
             );
           })}
         </nav>
 
-        {tab === "einstellungen" && chef ? (
+        {jahr && chef ? (
+          <JahresUebersicht daten={daten} lager={lager} herstellProzent={herstellProzentVon(daten)} vonLager={jahr === "lager"} onZurueck={() => { jahrZu(); window.scrollTo({ top: 0 }); }} onReloadLager={() => ladeLager()} />
+        ) : tab === "einstellungen" && chef ? (
           <EinstellungenTab
             daten={daten}
             setDaten={setDaten}
@@ -4304,15 +4643,20 @@ function App() {
         ) : tab === "expedit" || !chef ? (
           <ExpeditTab backtag={backtag} sorten={daten.sorten} kunden={daten.kunden} updateBacktag={updateBacktag} />
         ) : (
-          <KassaTab backtag={backtag} sorten={daten.sorten} kunden={daten.kunden} lager={lager} herstellProzent={herstellProzentVon(daten)} kalk={kalkKostenTag(daten, backtag)} stundenStandard={daten.kalk?.stunden} updateBacktag={updateBacktag} onDrucken={setDruck} />
+          <>
+            <div className="flex justify-end mb-3 no-print">
+              <Btn small onClick={() => { setJahr("app"); window.scrollTo({ top: 0 }); }}>📊 Jahresübersicht</Btn>
+            </div>
+            <KassaTab backtag={backtag} sorten={daten.sorten} kunden={daten.kunden} lager={lager} herstellProzent={herstellProzentVon(daten)} kalk={kalkKostenTag(daten, backtag)} stundenStandard={daten.kalk?.stunden} updateBacktag={updateBacktag} onDrucken={setDruck} />
+          </>
         )}
 
         <nav className="sm:hidden bottom-nav no-print fixed bottom-0 left-0 right-0 z-20 flex justify-around px-2 pt-2" style={{ backgroundColor: "rgba(255,255,255,0.95)", backdropFilter: "blur(10px)", borderTop: `1px solid ${COL.line}` }}>
           {tabs.map((t) => {
             const I = t.icon;
-            const on = tab === t.key;
+            const on = tab === t.key && !jahr;
             return (
-              <button key={t.key} onClick={() => { setTab(t.key); window.scrollTo({ top: 0 }); }} className="relative flex flex-col items-center gap-0.5 px-0.5 py-1 flex-1 min-w-0" style={{ color: on ? COL.accent : COL.inkMuted }}>
+              <button key={t.key} onClick={() => { setTab(t.key); if (jahr) jahrZu(true); window.scrollTo({ top: 0 }); }} className="relative flex flex-col items-center gap-0.5 px-0.5 py-1 flex-1 min-w-0" style={{ color: on ? COL.accent : COL.inkMuted }}>
                 <span className="flex items-center justify-center rounded-full" style={{ width: 44, height: 28, backgroundColor: on ? COL.accentSoft : "transparent" }}>
                   <I size={19} strokeWidth={on ? 2.4 : 2} />
                 </span>
