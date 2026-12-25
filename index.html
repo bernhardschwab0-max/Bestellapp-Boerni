@@ -1013,6 +1013,83 @@ function jahresAuswertung(j, daten, lager, herstellProzent) {
   const kalk = { stunden: j.kalk.stunden, stundensatz, lohn: j.kalk.lohn, zinsen: j.kalk.zinsen, summe: runden2(j.kalk.lohn + j.kalk.zinsen) };
   return { tage: j.tage, von: j.von, bis: j.bis, kunden, frei, w, kalk, einnahmen: netto, bestellEinnahmen: runden2(bestellBetrag - rabatt), ausgaben, gewinn: w.gewinn };
 }
+
+// ---------- Verpackung automatisch abziehen (Börni 25.12.2026: jede 4er-Packung Cookies = 1 Tüte + 1 Schleife,
+// für alle Kunden und den freien Verkauf; Kletzenbrot = 1 Tüte) ----------
+// Die Verpackungsliste liegt im Lager-Speicher (verbrauch, gepflegt in der Lager-App, Bereich „Verpackung“).
+// Bei jedem Eintrag steht unter „Wofür“ ein Produktname – er passt zu jeder Sorte, deren Name oder Kürzel
+// ihn enthält („Cookies“ → Cookies Hell und Cookies Dunkel). Am Tag des Backtags (und danach) zieht diese App
+// Bestellungen + freien Verkauf ab. Was schon abgezogen ist, steht beim Eintrag selbst: gebucht[backtagId] = { n, d }
+// – so wird nichts doppelt abgezogen, und spätere Änderungen an einem Backtag werden nur als Unterschied gebucht.
+const VERPACKUNG_ABZUG_AB = "2026-12-25"; // frühere Backtage nie (Verpackung gibt es erst seit 25.12.2026)
+const VERPACKUNG_TAGE = 30; // so weit zurück wird nachgerechnet; Buchungen älter als doppelt so lang werden gelöscht
+const vNorm = (s) => String(s || "").toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss").replace(/[^a-z0-9]/g, "");
+const verpackungPasst = (was, sorte) => {
+  const w = vNorm(was);
+  return !!w && !!sorte && [sorte.name, sorte.kurz].some((x) => vNorm(x).includes(w));
+};
+// Welche Sorten ein Verpackungs-Eintrag abdeckt und wie viel je Stück
+function verpackungSorten(v, sorten) {
+  return (sorten || []).map((s) => ({ s, f: (v.fuer || []).find((f) => verpackungPasst(f.was, s)) })).filter((x) => x.f);
+}
+// Bedarf eines Backtags: { verbrauchId: Menge } – jede Bestellzeile und der freie Verkauf auf ganze Stück aufgerundet
+function verpackungBedarf(backtag, sorten, verbrauch) {
+  const stueck = {};
+  const dazu = (sid, q) => { const n = Math.ceil((Number(q) || 0) - 1e-9); if (n > 0) stueck[sid] = (stueck[sid] || 0) + n; };
+  (backtag?.bestellungen || []).forEach((b) => Object.entries(b.items || {}).forEach(([sid, q]) => dazu(sid, q)));
+  Object.entries(backtag?.frei || {}).forEach(([sid, f]) => dazu(sid, zahl(f?.menge)));
+  const bedarf = {};
+  (verbrauch || []).forEach((v) =>
+    verpackungSorten(v, sorten).forEach(({ s, f }) => {
+      if (stueck[s.id]) bedarf[v.id] = runden2((bedarf[v.id] || 0) + stueck[s.id] * (zahl(f.menge) || 1));
+    })
+  );
+  // Kaputt gegangen / extra gebraucht (Börni 25.12.2026) – bei der Bestellung eingetragen: b.verpackungExtra[verbrauchId]
+  const ids = new Set((verbrauch || []).map((v) => v.id));
+  (backtag?.bestellungen || []).forEach((b) =>
+    Object.entries(b.verpackungExtra || {}).forEach(([id, n]) => {
+      if (ids.has(id) && zahl(n) > 0) bedarf[id] = runden2((bedarf[id] || 0) + zahl(n));
+    })
+  );
+  return bedarf;
+}
+// Neue Verpackungsliste mit allen fälligen Abzügen – oder null, wenn nichts zu tun ist
+function verpackungBuchen(verbrauch, daten, heute) {
+  if (!(verbrauch || []).length) return null;
+  const von = plusTage(heute, -VERPACKUNG_TAGE);
+  const weg = plusTage(heute, -2 * VERPACKUNG_TAGE);
+  const tage = (daten.backtage || []).filter((bt) => bt.datum <= heute && bt.datum >= von && bt.datum >= VERPACKUNG_ABZUG_AB);
+  const protokoll = [];
+  let geaendert = false;
+  const neu = verbrauch.map((v) => {
+    const gebucht = { ...(v.gebucht || {}) };
+    let stock = Number(v.stock) || 0;
+    let diff = 0;
+    tage.forEach((bt) => {
+      const soll = verpackungBedarf(bt, daten.sorten, [v])[v.id] || 0;
+      const ist = zahl(gebucht[bt.id]?.n);
+      if (soll === ist) return;
+      diff += soll - ist;
+      if (soll > 0) gebucht[bt.id] = { n: soll, d: bt.datum };
+      else delete gebucht[bt.id];
+    });
+    // Backtag gelöscht (noch im Zeitraum) → zurückgeben
+    Object.entries(gebucht).forEach(([id, g]) => {
+      if (g?.d >= von && g?.d >= VERPACKUNG_ABZUG_AB && !(daten.backtage || []).some((bt) => bt.id === id)) {
+        diff -= zahl(g.n);
+        delete gebucht[id];
+      }
+      else if (!g?.d || g.d < weg) delete gebucht[id];
+    });
+    const altGebucht = JSON.stringify(v.gebucht || {});
+    if (!diff && JSON.stringify(gebucht) === altGebucht) return v;
+    geaendert = true;
+    stock = Math.round((stock - diff) * 1000) / 1000;
+    if (diff) protokoll.push(diff > 0 ? `−${fmtNum(diff, 2)} ${v.name}` : `+${fmtNum(-diff, 2)} ${v.name} zurück`);
+    return { ...v, stock, gebucht };
+  });
+  return geaendert ? { verbrauch: neu, protokoll } : null;
+}
 const fmtProzent = (n) => (isFinite(n) ? `${Math.round(n)} %` : "–");
 function bestellText(b, sorten) {
   return sorten
@@ -1297,6 +1374,12 @@ function BestellEditor({ start, sorten, kunden, lager, herstellProzent, letzteBe
   const [waOffen, setWaOffen] = useState(!start?.id);
   const [waInfo, setWaInfo] = useState(null);
   const [alleSorten, setAlleSorten] = useState(false);
+  // Verpackung dieser Bestellung (aus der Lager-App) + was kaputt ging / extra gebraucht wurde
+  const [vExtra, setVExtra] = useState(start?.verpackungExtra || {});
+  const vbZeilen = (lager?.verbrauch || [])
+    .map((v) => ({ v, n: verpackungBedarf({ bestellungen: [{ items }] }, sorten, [v])[v.id] || 0 }))
+    .filter((z) => z.n > 0 || zahl(vExtra[z.v.id]) > 0);
+  const extraSetzen = (id, n) => setVExtra((x) => { const neu = { ...x }; if (n > 0) neu[id] = n; else delete neu[id]; return neu; });
 
   const kunde = kunden.find((k) => k.name.trim().toLowerCase() === kundeName.trim().toLowerCase());
   const letzte = kunde ? letzteBestellung(kunde.id) : null;
@@ -1327,7 +1410,9 @@ function BestellEditor({ start, sorten, kunden, lager, herstellProzent, letzteBe
     const k = kunde || onNeuerKunde(kundeName.trim());
     // Die WhatsApp-Nachricht wird nur zum Nachlesen gespeichert (nicht gedruckt); "notiz" kommt auf die Zettel
     const nachricht = quelle === "whatsapp" && waText.trim() ? waText.trim().slice(0, 500) : "";
-    onSave({ ...(start || {}), id: start?.id || uid(), kundeId: k.id, items: clean, rabatt, notiz: notiz.trim(), nachricht, quelle, bezahlt: start?.bezahlt || false });
+    const ids = new Set((lager?.verbrauch || []).map((v) => v.id));
+    const extra = Object.fromEntries(Object.entries(vExtra).filter(([id, n]) => zahl(n) > 0 && (ids.has(id) || !lager)));
+    onSave({ ...(start || {}), id: start?.id || uid(), kundeId: k.id, items: clean, rabatt, notiz: notiz.trim(), nachricht, quelle, bezahlt: start?.bezahlt || false, verpackungExtra: Object.keys(extra).length ? extra : undefined });
   };
 
   return (
@@ -1396,6 +1481,33 @@ function BestellEditor({ start, sorten, kunden, lager, herstellProzent, letzteBe
             {alleSorten ? "Nur aktive Sorten zeigen" : `+ Weitere Sorten (${sorten.filter((s) => !s.aktiv).length})`}
           </button>
         </div>
+
+        {vbZeilen.length > 0 && (
+          <div className="rounded-xl p-3" style={{ backgroundColor: COL.bg }}>
+            <div className="text-sm font-semibold mb-1">📦 Verpackung</div>
+            {vbZeilen.map(({ v, n }) => {
+              const x = zahl(vExtra[v.id]);
+              const rund = { width: 32, height: 32, border: `1px solid ${COL.line}`, backgroundColor: COL.surface };
+              return (
+                <div key={v.id} className="flex items-center justify-between gap-2 py-1.5 text-sm" style={{ borderTop: `1px solid ${COL.line}` }}>
+                  <span className="min-w-0">
+                    <b>{fmtNum(n + x, 2)}×</b> {v.name}
+                    <span className="block text-xs" style={{ color: x ? COL.amber : COL.inkMuted }}>
+                      {fmtNum(n, 2)} für die Bestellung{x ? ` + ${fmtNum(x, 2)} kaputt/extra` : ""}
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-xs text-right leading-tight" style={{ color: COL.inkMuted }}>kaputt/<br />extra</span>
+                    <button onClick={() => extraSetzen(v.id, x - 1)} disabled={x <= 0} className="rounded-full flex items-center justify-center" style={{ ...rund, opacity: x <= 0 ? 0.4 : 1 }} aria-label={`${v.name} weniger`}><IcMinus size={15} /></button>
+                    <b style={{ minWidth: 18, textAlign: "center", fontFamily: "'IBM Plex Mono', monospace" }}>{fmtNum(x, 2)}</b>
+                    <button onClick={() => extraSetzen(v.id, x + 1)} className="rounded-full flex items-center justify-center" style={rund} aria-label={`${v.name} mehr`}><IcPlus size={15} /></button>
+                  </span>
+                </div>
+              );
+            })}
+            <div className="text-xs mt-1" style={{ color: COL.inkMuted }}>Wird am Backtag automatisch vom Verpackungs-Bestand abgezogen.</div>
+          </div>
+        )}
 
         <div className="flex flex-col gap-2">
           <span className="text-sm" style={{ color: COL.inkMuted }}>Rabatt</span>
@@ -2032,6 +2144,8 @@ function BackzettelTab({ chef, backtag, backtage, sorten, lager, planer, updateB
         <p className="text-xs mt-2" style={{ color: COL.inkMuted }}>⚠️ = laut Lager-App nicht genug am Lager</p>
       </Card>
 
+      <VerpackungKarte backtag={backtag} sorten={sorten} lager={lager} />
+
       <div className="flex flex-wrap gap-2 no-print">
         <Btn onClick={() => onDrucken("backzettel")}><IcPrint size={16} /> Backzettel drucken</Btn>
       </div>
@@ -2043,6 +2157,50 @@ function BackzettelTab({ chef, backtag, backtage, sorten, lager, planer, updateB
         <div className="text-xs no-print" style={{ color: COL.inkMuted }}>Früher übergeben: {new Date(backtag.lagerUebergeben).toLocaleString("de-DE")} (zurücknehmen in der Lager-App → Bestellung → Bestellverlauf).</div>
       )}
     </div>
+  );
+}
+
+// Verpackung für den gewählten Backtag (Tüten, Schleifen …) – wird am Backtag automatisch abgezogen
+function VerpackungKarte({ backtag, sorten, lager }) {
+  const verbrauch = lager?.verbrauch || [];
+  const bedarf = verpackungBedarf(backtag, sorten, verbrauch);
+  const zeilen = verbrauch.filter((v) => bedarf[v.id] > 0);
+  if (!zeilen.length) return null;
+  const heute = isoHeute();
+  const fuer = (v) => verpackungSorten(v, sorten).map(({ s }) => s.kurz).join(", ");
+  const status = (v) => {
+    if (backtag.datum < VERPACKUNG_ABZUG_AB) return { text: "vor dem 25.12.2026 – wird nicht abgezogen", farbe: COL.inkMuted };
+    if (backtag.datum > heute) return { text: "wird am Backtag abgezogen", farbe: COL.inkMuted };
+    if (backtag.datum < plusTage(heute, -VERPACKUNG_TAGE)) return { text: "", farbe: COL.inkMuted };
+    return zahl(v.gebucht?.[backtag.id]?.n) === bedarf[v.id] ? { text: "✓ abgezogen", farbe: COL.ok } : { text: "⏳ wird gleich abgezogen", farbe: COL.amber };
+  };
+  return (
+    <Card className="!p-4 no-print">
+      <H2>📦 Verpackung</H2>
+      <div className="flex flex-col gap-1.5 text-sm">
+        {zeilen.map((v) => {
+          const st = status(v);
+          const restNachher = (Number(v.stock) || 0) - (backtag.datum > heute ? bedarf[v.id] : 0);
+          return (
+            <div key={v.id} className="flex items-start justify-between gap-2">
+              <span className="min-w-0">
+                <b style={{ fontFamily: "'IBM Plex Mono', monospace" }}>{fmtNum(bedarf[v.id], 2)}×</b> {v.name}
+                <span className="block text-xs" style={{ color: COL.inkMuted }}>für {fuer(v)}</span>
+              </span>
+              <span className="text-xs text-right shrink-0" style={{ color: st.farbe }}>
+                {st.text}
+                <span className="block" style={{ color: restNachher < 0 ? COL.warn : COL.inkMuted }}>
+                  {restNachher < 0 ? "⚠️ " : ""}Bestand {fmtNum(Number(v.stock) || 0, 2)}{backtag.datum > heute ? ` → ${fmtNum(restNachher, 2)}` : ""}
+                </span>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      <p className="text-xs mt-2" style={{ color: COL.inkMuted }}>
+        Aus Bestellungen und freiem Verkauf. Liste, Bestand und „Wofür“ pflegst du in der Lager-App unter „Verpackung“.
+      </p>
+    </Card>
   );
 }
 
@@ -4224,11 +4382,39 @@ function App() {
   const ladeLager = async (c = latestRef.current.config) => {
     try {
       const rec = await binRead(c.apiKey, c.lagerBin);
-      setLager({ recipes: rec.recipes || [], materials: rec.materials || [] });
+      setLager({ recipes: rec.recipes || [], materials: rec.materials || [], verbrauch: rec.verbrauch || [] });
     } catch (e) {
       setLager(null);
     }
   };
+  // Verpackung (Tüten, Schleifen …) am Backtag automatisch vom Verpackungs-Bestand im Lager-Speicher abziehen.
+  // Geschrieben wird nur, wenn nach dem zuletzt gelesenen Stand wirklich etwas fällig ist (spart Zugriffe);
+  // vor dem Schreiben frisch lesen, damit nichts überschrieben und nichts doppelt abgezogen wird.
+  const verpackungLaeuft = useRef(false);
+  useEffect(() => {
+    if (!loadedRef.current || !lager || !(lager.verbrauch || []).length || !config?.lagerBin) return;
+    if (!verpackungBuchen(lager.verbrauch, daten, isoHeute())) return;
+    const t = setTimeout(async () => {
+      if (verpackungLaeuft.current) return;
+      verpackungLaeuft.current = true;
+      try {
+        const c = latestRef.current.config;
+        const rec = await binRead(c.apiKey, c.lagerBin);
+        const b = verpackungBuchen(rec.verbrauch || [], latestRef.current.daten, isoHeute());
+        if (b) {
+          const { _stand, ...rest } = rec;
+          await binWrite(c.apiKey, c.lagerBin, { ...rest, verbrauch: b.verbrauch, _stand: { zeit: new Date().toISOString(), geraet: "bestell", art: "Bestell-App" } });
+          if (b.protokoll.length) Zugang.log(`Verpackung automatisch: ${b.protokoll.join(", ")}`);
+        }
+        setLager((l) => (l ? { ...l, verbrauch: b ? b.verbrauch : rec.verbrauch || [] } : l));
+      } catch (e) {
+        // nächster Versuch beim nächsten Öffnen oder bei der nächsten Änderung
+      } finally {
+        verpackungLaeuft.current = false;
+      }
+    }, 3000);
+    return () => clearTimeout(t);
+  }, [lager, daten.backtage, daten.sorten]);
   // Liest den Bestell-Speicher; liefert den Rohstand (für den Abgleich) und die fertigen Daten (mit Sorten-Updates)
   const ladeDaten = async (c) => {
     const rec = await binRead(c.apiKey, c.bestellBin);
